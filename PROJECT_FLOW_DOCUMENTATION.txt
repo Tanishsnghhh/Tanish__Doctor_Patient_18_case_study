@@ -1,0 +1,569 @@
+================================================================
+  DOCTOR APPOINTMENT BOOKING APP — PROJECT FLOW DOCUMENTATION
+  Backend: Node.js + Express + MongoDB
+  Frontend: Flutter (Web)
+================================================================
+
+TABLE OF CONTENTS
+-----------------
+1. System Architecture
+2. Database Schema
+3. API Reference
+4. Flutter Screens & Widget Architecture
+5. Authentication Flow
+6. Services Layer (Flutter)
+7. User Journey Flows
+8. Doctor Dashboard — Data Flow
+9. Appointment Lifecycle
+10. Security Design
+11. Availability System
+12. Review System
+13. API Quick Reference Table
+
+================================================================
+SECTION 1 — SYSTEM ARCHITECTURE
+================================================================
+
+  [Flutter Web App]
+       |
+       | HTTP REST (port 3000)
+       | Authorization: Bearer <JWT>
+       v
+  [Express.js Server — server.js]
+       |
+       | Mongoose ODM
+       v
+  [MongoDB — doctor_appointments]
+    ├── users
+    ├── doctors
+    ├── doctoravailabilities
+    ├── appointments
+    └── reviews
+
+Key Libraries:
+  Backend  : express, mongoose, jsonwebtoken, bcryptjs, cors, dotenv
+  Frontend : http, shared_preferences, flutter_rating_bar (implied)
+
+================================================================
+SECTION 2 — DATABASE SCHEMA
+================================================================
+
+COLLECTION: users
+  _id              ObjectId (auto)
+  fullName         String, required
+  email            String, required, unique
+  passwordHash     String, required (bcrypt hash)
+  phone            String
+  address          { street, city, state, zipCode }
+  bloodGroup       Enum [A+,A-,B+,B-,AB+,AB-,O+,O-]
+  dateOfBirth      Date
+  gender           Enum [Male, Female, Other]
+  createdAt        Date (timestamps)
+  updatedAt        Date (timestamps)
+
+COLLECTION: doctors
+  _id                  ObjectId (auto)
+  fullName             String, required
+  email                String, required, unique
+  password             String, required, select:false (bcrypt hash)
+  specialization       String, required
+  medicalLicenseNumber String, required, unique
+  yearsOfExperience    Number
+  hospital             String
+  consultationFee      Number
+  bio                  String
+  languages            [String]
+  rating               Number (auto-updated by Review post-save hook)
+  totalReviews         Number (auto-updated by Review post-save hook)
+  createdAt / updatedAt
+
+COLLECTION: doctoravailabilities
+  doctorId             ObjectId → Doctor, required
+  dayOfWeek            Enum [Monday,...,Sunday]
+  startTime            String (HH:MM)
+  endTime              String (HH:MM)
+  slotDuration         Number (minutes)
+  availableSlots       [String]  (auto-generated, e.g. ["09:00","09:30",...])
+  UNIQUE INDEX: { doctorId, dayOfWeek }  (upsert, one record per day)
+
+COLLECTION: appointments
+  _id                  ObjectId (auto)
+  userId               ObjectId → User, required
+  doctorId             String (MongoDB _id of doctor — saved at booking time)
+  doctorName           String
+  date                 String (ISO date string, e.g. "2026-03-12T00:00:00.000Z")
+  time                 String (e.g. "09:00" or "09:00 AM")
+  status               Enum [pending, confirmed, completed, cancelled], default: 'pending'
+  patientName          String
+  patientAge           Number
+  patientGender        String
+  patientBloodGroup    String
+  symptoms             String
+  insuranceProvider    String
+  emergencyContact     String
+  additionalNotes      String
+  createdAt / updatedAt
+  INDEX: userId (fast patient history queries)
+
+COLLECTION: reviews
+  _id          ObjectId (auto)
+  doctorId     String, required
+  patientId    String, required
+  rating       Number 1–5, required
+  comment      String
+  createdAt / updatedAt
+  UNIQUE INDEX: { doctorId, patientId }  (one review per patient per doctor)
+  POST-SAVE HOOK: re-aggregates doctor's average rating and totalReviews count
+
+================================================================
+SECTION 3 — API REFERENCE
+================================================================
+
+--- PUBLIC ENDPOINTS (no auth required) ---
+
+GET  /health
+  Response: { status:'ok', database:'connected', timestamp }
+
+GET  /doctors
+  Query: ?search=<name_or_spec>  ?specialization=<spec>
+  Response: [ Doctor, ... ]  (password excluded)
+
+GET  /doctors/:id
+  Response: Doctor object
+
+POST /auth/register
+  Body: { fullName, email, password, phone?, address?, bloodGroup?, dateOfBirth?, gender? }
+  Response 201: { token, user: { id, fullName, email, role:'patient' } }
+
+POST /auth/login
+  Body: { email, password }
+  Response 200: { token, user: { id, fullName, email, role:'patient' } }
+
+POST /auth/doctor/register
+  Body: { fullName, email, password, specialization, medicalLicenseNumber, ... }
+  Response 201: { token, doctor: { id, fullName, email, role:'doctor' } }
+
+POST /auth/doctor/login
+  Body: { email, password }
+  Response 200: { token, doctor: { id, fullName, email, role:'doctor' } }
+
+GET  /availability/:doctorId
+  Response: [ { dayOfWeek, availableSlots, ... }, ... ]
+
+GET  /reviews/:doctorId
+  Response: [ { rating, comment, patientId, createdAt }, ... ]
+
+--- PROTECTED ENDPOINTS (Authorization: Bearer <JWT> required) ---
+
+POST /appointments
+  Body: { doctorId, doctorName, date, time, patientName, patientAge,
+          patientGender, symptoms, ... }
+  Note: doctorId MUST be in request body — saved to DB, used for role-based GET
+  Response 201: Appointment object (status: 'pending')
+
+GET  /appointments
+  Role-based behaviour (from JWT):
+    role='doctor'  → finds { doctorId: req.userId }, sorted date ASC, time ASC
+    role='patient' → finds { userId:   req.userId }, sorted createdAt DESC
+  Response 200: [ Appointment, ... ]
+
+DELETE /appointments/:id
+  Security: finds { _id, userId: req.userId } — patient can only delete own
+  Response 200: { message: 'Appointment cancelled' }
+
+PATCH /appointments/:id/complete          ← NEW
+  Role check: req.role must be 'doctor' (403 otherwise)
+  Security: finds { _id, doctorId: req.userId } — doctor can only complete own patients
+  Updates: { status: 'completed' }
+  Response 200: Updated appointment object
+  Response 403: { error: 'Only doctors can mark appointments as completed' }
+  Response 404: { error: 'Appointment not found' }
+
+GET  /auth/doctor/profile
+  Response: Doctor object (password excluded)
+
+POST /availability
+  Body: { doctorId, dayOfWeek, startTime, endTime, slotDuration }
+  Generates availableSlots array automatically
+  Upserts (no duplicates per doctor/day)
+  Response 201: Availability object
+
+POST /reviews
+  Body: { doctorId, patientId, rating, comment }
+  Unique per { doctorId, patientId } — 409 if duplicate
+  Post-save hook updates doctor.rating and doctor.totalReviews
+  Response 201: Review object
+
+================================================================
+SECTION 4 — FLUTTER SCREENS & WIDGET ARCHITECTURE
+================================================================
+
+main.dart
+  - MaterialApp with Material 3 theme (blue color scheme)
+  - Named routes: '/' → SplashScreen, '/home' → HomeScreen,
+    '/login' → LoginScreen, '/register' → RegisterScreen,
+    '/doctors' → DoctorListScreen, '/book' → BookingScreen,
+    '/success' → SuccessScreen, '/history' → AppointmentHistoryScreen,
+    '/doctor-home' → DoctorHomeScreen, '/availability' → AvailabilityScreen
+
+SCREEN: HomeScreen
+  - Reads 'role' from SharedPreferences
+  - role == 'doctor' → pushes '/doctor-home'
+  - role == 'patient' → shows patient dashboard with quick links
+
+SCREEN: DoctorHomeScreen  ← MAJOR SCREEN
+  State vars:
+    _doctor         Map<String, dynamic>?
+    _appointments   List<dynamic>   (all appointments for this doctor)
+    _availability   List<dynamic>
+    _reviews        List<dynamic>   (all reviews for this doctor)
+  _loadAll() runs Future.wait([_fetchAppointments, _fetchAvailability, _fetchReviews])
+  Sections:
+    1. _ProfileCard     — name, spec, fee, experience, hospital, languages (from DB)
+    2. _StatsOverview   — receives appointments + reviews, computes live stats
+    3. _AppointmentList — status != completed && status != cancelled (upcoming)
+    4. _CompletedAppointmentList — status == completed, shows reviews inline
+
+  _StatsOverview (receives appointments, reviews):
+    todayCount  = appointments where DateTime.parse(date.substring(0,10)) matches today
+    totalPts    = appointments.length
+    liveRating  = sum(r['rating']) / reviews.length  (from live reviews list)
+    totalReviews = reviews.length                    (live, not stale local storage)
+
+  _AppointmentList:
+    Filters: status != 'cancelled' AND status != 'completed'
+    Has onReloaded callback (passed down to _AppointmentTile)
+
+  _AppointmentTile (StatefulWidget):
+    _completing bool — disables button during API call
+    "Mark as Completed" button → AlertDialog → markAppointmentComplete(id)
+    On success: calls onCompleted() → parent calls onReloaded() → _loadAll()
+
+  _CompletedAppointmentList:
+    Filters: status == 'completed'
+    For each appointment, finds matching review by for-loop on patientId
+    Passes Map<String, dynamic>? review to _CompletedAppointmentTile
+
+  _CompletedAppointmentTile:
+    Green "Completed" badge
+    Patient details (name, date, time, symptoms)
+    If review != null: star rating + comment
+    If review == null: "No review yet" text
+
+SCREEN: AppointmentHistoryScreen  ← PATIENT SCREEN
+  FutureBuilder on ApiService.fetchAppointments()
+  _AppointmentCard (StatefulWidget):
+    _expanded bool — AnimatedCrossFade for expand/collapse
+    Header always shows:
+      - Doctor name + specialization
+      - status == 'completed' → green Chip "Completed" with check icon
+      - status == 'cancelled' → red Chip "Cancelled" with cancel icon
+    _isPast getter:
+      Parses appt.date (ISO string, first 10 chars) + appt.time
+      Handles "HH:MM" (24hr) AND "HH:MM AM/PM" (12hr) formats
+      Returns DateTime.now().isAfter(apptDateTime)
+    Button priority logic:
+      status == 'completed' → "Rate Doctor" (amber)
+      status == 'cancelled' → SizedBox.shrink() (nothing)
+      _isPast == true       → "Rate Doctor" (amber, only if doctorId != null)
+      else (future)         → "Cancel Appointment" (red, opens confirmation dialog)
+
+SCREEN: BookingScreen
+  Reads doctor from ModalRoute arguments
+  Date picker → fetches doctor availability → filters slots for that dayOfWeek
+  Patient details form (age, gender, blood group, symptoms, insurance, emergency contact)
+  Submits: body includes doctorId (doctor._id) — REQUIRED for role-based GET
+
+SCREEN: DoctorListScreen
+  Fetches GET /doctors (supports search + specialization filter)
+  Taps → DoctorDetailScreen
+
+SCREEN: AvailabilityScreen
+  Day of week picker + start/end time + slot duration
+  POST /availability → shows generated slots preview
+
+================================================================
+SECTION 5 — AUTHENTICATION FLOW
+================================================================
+
+PATIENT REGISTRATION:
+  POST /auth/register → bcrypt.hash(password, 10) → new User saved
+  Response: JWT { userId: user._id, role: 'patient' }, expiry 7d
+  Flutter: saves token + role + userId + name in SharedPreferences
+
+PATIENT LOGIN:
+  POST /auth/login → find user by email → bcrypt.compare(password, hash)
+  Response: same JWT structure
+
+DOCTOR REGISTRATION:
+  POST /auth/doctor/register → Doctor.pre('save') hook hashes password
+  Response: JWT { userId: doctor._id, role: 'doctor' }
+  Flutter: saves token + role + doctorId + name
+
+DOCTOR LOGIN:
+  POST /auth/doctor/login → find doctor → doctor.comparePassword(plain)
+  Response: same JWT structure
+
+JWT MIDDLEWARE (authMiddleware):
+  const payload = jwt.verify(token, process.env.JWT_SECRET);
+  req.userId = payload.userId;
+  req.role   = payload.role;    // 'patient' | 'doctor'
+  next();
+
+HOME ROUTING (Flutter):
+  HomeScreen reads SharedPreferences('role'):
+    'doctor'  → Navigator.pushReplacementNamed('/doctor-home')
+    'patient' → patient dashboard
+
+================================================================
+SECTION 6 — FLUTTER SERVICES LAYER
+================================================================
+
+StorageService:
+  saveToken(token), getToken(), saveUserData(key, value), getUserData(key)
+  Uses SharedPreferences for persistent token/role storage
+
+AuthService:
+  login(email, password) → POST /auth/login
+  register(...) → POST /auth/register
+  doctorLogin(email, password) → POST /auth/doctor/login
+  doctorRegister(...) → POST /auth/doctor/register
+
+ApiService (all static methods, all send JWT header):
+  fetchDoctors({search, specialization}) → GET /doctors
+  fetchDoctorById(id) → GET /doctors/:id
+  bookAppointment(appt) → POST /appointments  [body includes doctorId]
+  fetchAppointments() → GET /appointments     [role-aware on server side]
+  deleteAppointment(id) → DELETE /appointments/:id
+  markAppointmentComplete(id) → PATCH /appointments/:id/complete  ← NEW
+  fetchAvailability(doctorId) → GET /availability/:doctorId
+  setAvailability(...) → POST /availability
+  submitReview({doctorId, patientId, rating, comment}) → POST /reviews
+  fetchReviews(doctorId) → GET /reviews/:doctorId
+
+================================================================
+SECTION 7 — USER JOURNEY FLOWS
+================================================================
+
+--- JOURNEY 1: Patient Books Appointment ---
+  1. Open app → SplashScreen → HomeScreen (patient role)
+  2. Tap "Find Doctors" → DoctorListScreen (GET /doctors)
+  3. Tap doctor → DoctorDetailScreen (GET /doctors/:id)
+  4. Tap "Book Appointment" → BookingScreen
+  5. Select date → GET /availability/:doctorId → filter by dayOfWeek → show slots
+  6. Select time slot → fill patient form → tap "Confirm Booking"
+  7. POST /appointments (body includes doctorId) → status: 'pending' created
+  8. Navigate to SuccessScreen with confirmation ID
+
+--- JOURNEY 2: Patient Views History ---
+  1. HomeScreen → "My Appointments" → AppointmentHistoryScreen
+  2. GET /appointments (JWT role='patient') → sorted createdAt DESC
+  3. Cards show status badges (Completed: green, Cancelled: red, Pending: no badge)
+  4. Tap card → AnimatedCrossFade expands full details
+
+--- JOURNEY 3: Patient Cancels Appointment ---
+  1. AppointmentHistoryScreen → future appointment card (status != completed/cancelled)
+  2. Tap "Cancel Appointment" → AlertDialog
+  3. DELETE /appointments/:id (JWT verifies userId) → appointment removed from DB
+  4. onDeleted() → FutureBuilder rebuilds → card gone
+
+--- JOURNEY 4: Doctor Logs In ---
+  1. LoginScreen → "Doctor" tab → POST /auth/doctor/login
+  2. JWT role='doctor' saved → HomeScreen → pushes /doctor-home
+  3. DoctorHomeScreen: _loadAll() fires Future.wait of 3 fetches in parallel
+
+--- JOURNEY 5: Doctor Views Dashboard ---
+  1. _fetchAppointments() → GET /appointments (JWT role='doctor', finds by doctorId)
+  2. _fetchAvailability() → GET /availability/:doctorId
+  3. _fetchReviews() → GET /reviews/:doctorId
+  4. All 3 complete → setState → UI renders Profile + Stats + Upcoming + Completed
+
+--- JOURNEY 6: Doctor Marks Complete ---
+  1. Upcoming appointment tile → tap "Mark as Completed" → AlertDialog
+  2. PATCH /appointments/:id/complete (JWT role='doctor', doctorId verified)
+  3. Backend: findOneAndUpdate({_id, doctorId}, {status:'completed'})
+  4. Flutter: 200 received → onCompleted() → _loadAll() refreshes
+  5. Appointment moves from Upcoming to Completed section instantly
+
+--- JOURNEY 7: Patient Rates Doctor ---
+  1. AppointmentHistoryScreen → completed/past appointment
+  2. "Rate Doctor" button visible (status=='completed' OR _isPast==true)
+  3. Tap → bottom sheet → star picker (1–5) + comment field
+  4. POST /reviews → Review saved → post-save hook updates doctor.rating + totalReviews
+  5. Doctor dashboard: on next _loadAll(), Reviews and Avg Rating update
+
+--- JOURNEY 8: Doctor Sets Availability ---
+  1. DoctorHomeScreen → "Manage Schedule" → AvailabilityScreen
+  2. Pick dayOfWeek, startTime, endTime, slotDuration
+  3. POST /availability → server generates slots array → upserts record
+  4. Confirmation shown with generated slot list
+
+--- JOURNEY 9: Doctor Sees Live Stats ---
+  1. Dashboard loads → _loadAll() fetches appointments + reviews in parallel
+  2. _StatsOverview receives both lists
+  3. todayCount: for each appt, parse date ISO string → compare year/month/day to today
+  4. totalReviews: reviews.length (always fresh from DB)
+  5. liveRating: sum all r['rating'] / reviews.length
+  6. Stats always reflect current DB state, not stale login-time values
+
+--- JOURNEY 10: Completed Appointment with Inline Review ---
+  1. Doctor dashboard → Completed Appointments section
+  2. For each completed appointment: loop reviews list to find matching patientId
+  3. If review found: show star rating + comment below appointment details
+  4. If no review: show "No review yet" text
+
+================================================================
+SECTION 8 — DOCTOR DASHBOARD DATA FLOW
+================================================================
+
+  DoctorHomeScreen._loadAll()
+    ├── _fetchAppointments()
+    │     GET /appointments → role='doctor' → { doctorId: req.userId }
+    │     Sets _appointments (ALL statuses)
+    │
+    ├── _fetchAvailability()
+    │     GET /availability/:doctorId
+    │     Sets _availability
+    │
+    └── _fetchReviews()
+          GET /reviews/:doctorId
+          Sets _reviews
+
+  Rendering after all 3 complete:
+    _ProfileCard        ← _doctor map (from SharedPreferences / profile endpoint)
+    _StatsOverview      ← (_appointments, _reviews)
+    _AppointmentList    ← _appointments.where(status != completed && status != cancelled)
+    _CompletedList      ← _appointments.where(status == completed), matched with _reviews
+
+================================================================
+SECTION 9 — APPOINTMENT LIFECYCLE
+================================================================
+
+  [PATIENT BOOKS]     status: 'pending'
+         |
+         | (future: doctor confirms — manual or auto)
+         v
+  [CONFIRMED]         status: 'confirmed'
+         |
+     +---+---+
+     |       |
+     v       v
+[DOCTOR MARKS  [PATIENT CANCELS]
+ COMPLETE]      status: 'cancelled'
+ status:
+ 'completed'
+     |
+     v
+[PATIENT RATES]  → Review saved → Doctor rating updated
+
+Patient UI shows:
+  pending   → upcoming card, Cancel button
+  confirmed → upcoming card, Cancel button
+  completed → completed card, green badge, Rate Doctor button
+  cancelled → card with red Cancelled badge, no action button
+
+Doctor UI shows:
+  pending/confirmed → Upcoming Appointments section, Mark Complete button
+  completed         → Completed Appointments section, reviews inline
+
+================================================================
+SECTION 10 — SECURITY DESIGN
+================================================================
+
+1. PASSWORD SECURITY
+   - bcryptjs with 10 salt rounds (≈100ms per hash)
+   - One-way hash — cannot be reversed
+   - Doctor password has select:false — never returned in queries
+
+2. TOKEN SECURITY
+   - JWT signed with JWT_SECRET from .env file
+   - Payload: { userId, role }
+   - 7-day expiry
+   - Bearer token scheme — sent in Authorization header, not query string
+
+3. RESOURCE OWNERSHIP ENFORCEMENT
+   DELETE /appointments/:id
+     findOneAndDelete({ _id, userId: req.userId })
+     → Patient can only delete their OWN appointments
+
+   PATCH /appointments/:id/complete
+     req.role === 'doctor' check (403 if patient)
+     findOneAndUpdate({ _id, doctorId: req.userId })
+     → Doctor can only complete appointments ASSIGNED to them
+
+4. ROLE SEPARATION
+   req.role from verified JWT → cannot be spoofed
+   GET /appointments returns different data per role
+   PATCH /complete returns 403 to non-doctors
+
+5. CORS
+   app.use(cors()) — allows Flutter web (different port) to call API
+
+================================================================
+SECTION 11 — AVAILABILITY SYSTEM
+================================================================
+
+POST /availability body:
+  { doctorId, dayOfWeek: 'Monday', startTime: '09:00', endTime: '12:00', slotDuration: 30 }
+
+Server logic:
+  Parse startTime/endTime → minutes since midnight
+  Generate slots:
+    current = 9*60 = 540
+    while (current < 12*60=720):
+      push "HH:MM" formatted string
+      current += 30
+  Result: ["09:00","09:30","10:00","10:30","11:00","11:30"]
+
+Upsert:
+  findOneAndUpdate({ doctorId, dayOfWeek }, newData, { upsert: true })
+  → No duplicate records per doctor/day
+
+Flutter booking:
+  Fetch availability array → filter for selected date's dayOfWeek
+  → Display only doctor's real available time slots
+
+================================================================
+SECTION 12 — REVIEW SYSTEM
+================================================================
+
+Flow:
+  1. Patient submits review: POST /reviews { doctorId, patientId, rating, comment }
+  2. Unique constraint { doctorId, patientId } → 409 if patient already reviewed this doctor
+  3. Review.post('save') hook fires:
+     Aggregate({ $match: { doctorId } }, { $group: { avg: $avg:$rating, count: $sum:1 } })
+     Doctor.findByIdAndUpdate(doctorId, { rating: avg, totalReviews: count })
+  4. Doctor's stored rating/totalReviews always reflect real aggregate from DB
+
+Doctor dashboard reads reviews live:
+  GET /reviews/:doctorId → _reviews list
+  liveRating computed in _StatsOverview from _reviews items
+  totalReviews = _reviews.length
+  (NOT from doctor['totalReviews'] — that would be stale login-time snapshot)
+
+================================================================
+SECTION 13 — API QUICK REFERENCE TABLE
+================================================================
+
+Method  | Endpoint                         | Auth | Role    | Description
+--------|----------------------------------|------|---------|----------------------------
+GET     | /health                          | No   | -       | Health check
+GET     | /doctors                         | No   | -       | List all doctors
+GET     | /doctors/:id                     | No   | -       | Single doctor
+POST    | /auth/register                   | No   | -       | Patient registration
+POST    | /auth/login                      | No   | -       | Patient login
+POST    | /auth/doctor/register            | No   | -       | Doctor registration
+POST    | /auth/doctor/login               | No   | -       | Doctor login
+GET     | /availability/:doctorId          | No   | -       | Doctor schedule
+GET     | /reviews/:doctorId               | No   | -       | Doctor reviews
+POST    | /appointments                    | JWT  | any     | Book appointment
+GET     | /appointments                    | JWT  | any     | Role-based fetch
+DELETE  | /appointments/:id                | JWT  | patient | Cancel appointment
+PATCH   | /appointments/:id/complete       | JWT  | doctor  | Mark complete (NEW)
+GET     | /auth/doctor/profile             | JWT  | doctor  | Own profile
+POST    | /availability                    | JWT  | doctor  | Set schedule
+POST    | /reviews                         | JWT  | patient | Submit review
+
+================================================================
+END OF DOCUMENTATION
+================================================================
